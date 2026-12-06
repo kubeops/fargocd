@@ -68,6 +68,11 @@ rules:
   resources:
   - configmaps
   - secrets
+  verbs:
+  - get
+- apiGroups:
+  - ""
+  resources:
   - services
   verbs:
   - get

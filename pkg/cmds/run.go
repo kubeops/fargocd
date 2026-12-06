@@ -46,6 +46,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/certwatcher"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
@@ -198,6 +199,10 @@ func runOperator(opts runOptions) error {
 		HealthProbeBindAddress: opts.probeAddr,
 		LeaderElection:         opts.enableLeaderElection,
 		LeaderElectionID:       "03b9a431.fargocd.appscode.com",
+		// Uncached reads avoid needing cluster-wide list/watch on Secrets and ConfigMaps.
+		Client: client.Options{Cache: &client.CacheOptions{
+			DisableFor: []client.Object{&core.Secret{}, &core.ConfigMap{}},
+		}},
 	})
 	if err != nil {
 		setupLog.Error(err, "unable to start manager")
