@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"kubeops.dev/fargocd/pkg/ignoregen"
@@ -519,6 +520,62 @@ func TestReconcile_DeleteRetainsHookClusterRoles(t *testing.T) {
 	}
 	if got := syncOptions(c, hookSA); got != "" {
 		t.Errorf("hook ServiceAccount sync-options = %q, want none", got)
+	}
+}
+
+func TestReconcile_DeleteSkipsForbiddenHookClusterRoles(t *testing.T) {
+	stubIgnoreDetect(t)
+	sch := newScheme(t)
+
+	now := metav1.Now()
+	hr := sampleHelmRelease("kubedb", "kubedb")
+	hr.DeletionTimestamp = &now
+
+	app := &argov1a1.Application{
+		ObjectMeta: metav1.ObjectMeta{Name: "kubedb", Namespace: "argocd"},
+		Status: argov1a1.ApplicationStatus{Resources: []argov1a1.ResourceStatus{
+			{Group: "rbac.authorization.k8s.io", Version: "v1", Kind: "ClusterRole", Name: "kubedb-hook", Hook: true},
+			{Group: "rbac.authorization.k8s.io", Version: "v1", Kind: "ClusterRole", Name: "appscode:license-checker", Hook: true},
+		}},
+	}
+	forbiddenRole := &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "kubedb-hook"}}
+	hookRole := &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "appscode:license-checker"}}
+
+	c := fake.NewClientBuilder().
+		WithScheme(sch).
+		WithObjects(hr, app, forbiddenRole, hookRole).
+		WithStatusSubresource(&fluxhelmv2.HelmRelease{}, &argov1a1.Application{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if obj.GetName() == "kubedb-hook" {
+					if data, _ := patch.Data(obj); string(data) != "{}" {
+						return apierrors.NewForbidden(rbacv1.Resource("clusterroles"), obj.GetName(), errors.New("attempting to grant RBAC permissions not currently held"))
+					}
+				}
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+		}).
+		Build()
+
+	r := &HelmReleaseReconciler{
+		Client:        c,
+		Scheme:        sch,
+		ArgoClient:    c,
+		Mode:          mode.InCluster,
+		ArgoNamespace: "argocd",
+	}
+	if _, err := r.reconcileDelete(context.Background(), hr, "argocd"); err != nil {
+		t.Fatalf("reconcileDelete: %v", err)
+	}
+
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(app), &argov1a1.Application{}); !apierrors.IsNotFound(err) {
+		t.Errorf("Application get after delete: err = %v, want NotFound", err)
+	}
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(hookRole), hookRole); err != nil {
+		t.Fatalf("get hook ClusterRole: %v", err)
+	}
+	if got := hookRole.Annotations["argocd.argoproj.io/sync-options"]; got != "Delete=false" {
+		t.Errorf("hook ClusterRole after a forbidden one: sync-options = %q, want %q", got, "Delete=false")
 	}
 }
 

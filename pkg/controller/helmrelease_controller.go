@@ -509,7 +509,7 @@ func (r *HelmReleaseReconciler) retainHookClusterRoles(ctx context.Context, app 
 // the resourceVersion makes the second patch fail if it changed in between.
 func (r *HelmReleaseReconciler) retainObject(ctx context.Context, obj *unstructured.Unstructured) error {
 	if err := r.Patch(ctx, obj, client.RawPatch(types.MergePatchType, []byte("{}"))); err != nil {
-		return client.IgnoreNotFound(err)
+		return r.skipForbidden(ctx, obj, err)
 	}
 	current := obj.GetAnnotations()[synccommon.AnnotationSyncOptions]
 	options := withSyncOption(current, synccommon.SyncOptionDisableDeletion)
@@ -525,7 +525,17 @@ func (r *HelmReleaseReconciler) retainObject(ctx context.Context, obj *unstructu
 	if err != nil {
 		return err
 	}
-	return client.IgnoreNotFound(r.Patch(ctx, obj, client.RawPatch(types.MergePatchType, patch)))
+	return r.skipForbidden(ctx, obj, r.Patch(ctx, obj, client.RawPatch(types.MergePatchType, patch)))
+}
+
+// skipForbidden lets the delete go on without retaining obj: the RBAC
+// escalation check refuses patching a ClusterRole whose rules fargocd lacks.
+func (r *HelmReleaseReconciler) skipForbidden(ctx context.Context, obj *unstructured.Unstructured, err error) error {
+	if apierrors.IsForbidden(err) {
+		log.FromContext(ctx).Info("skip retaining hook object", "name", obj.GetName(), "reason", err.Error())
+		return nil
+	}
+	return client.IgnoreNotFound(err)
 }
 
 func withSyncOption(current, option string) string {

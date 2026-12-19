@@ -74,7 +74,11 @@ For a given `HelmRelease`:
    ClusterRole in `Application.status.resources`, keeping any options
    already set. It reads the live object with an empty merge patch, so it
    needs only `patch` on `clusterroles`. Hooks of other kinds are still
-   pruned.
+   pruned. The kube-apiserver's RBAC escalation check refuses changing a
+   ClusterRole unless the caller holds all its rules, so fargocd's `patch`
+   is limited by `resourceNames` to the two licence roles and fargocd is
+   bound to both. A refused patch on any other hook ClusterRole is logged
+   and skipped; that role is deleted with its Application, as before.
 4. **Finalizer** — add the finalizer if missing and requeue. Subsequent
    reconciles see the finalizer and proceed.
 5. **Suspend** — honour `spec.suspend`; do nothing further if set.
