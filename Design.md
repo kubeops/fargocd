@@ -63,6 +63,18 @@ For a given `HelmRelease`:
    present, delete the Application and remove the finalizer. The
    Application is looked up under the cluster-aware Application name (see
    below) so multi-cluster names do not orphan resources.
+
+   **Hooks on delete.** Argo CD's cascade delete prunes Helm hooks too,
+   while Helm leaves them on uninstall. Some hook ClusterRoles are shared
+   by several charts (`appscode:license-checker`, `appscode:license-reader`)
+   and Argo CD tracks each under whichever Application recreated it last,
+   so deleting that one HelmRelease would remove the role for every
+   operator. Before deleting the Application, fargocd adds `Delete=false`
+   to the `argocd.argoproj.io/sync-options` annotation of every hook
+   ClusterRole in `Application.status.resources`, keeping any options
+   already set. It reads the live object with an empty merge patch, so it
+   needs only `patch` on `clusterroles`. Hooks of other kinds are still
+   pruned.
 4. **Finalizer** — add the finalizer if missing and requeue. Subsequent
    reconciles see the finalizer and proceed.
 5. **Suspend** — honour `spec.suspend`; do nothing further if set.

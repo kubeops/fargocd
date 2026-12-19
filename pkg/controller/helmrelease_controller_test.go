@@ -29,6 +29,7 @@ import (
 	"github.com/fluxcd/pkg/apis/meta"
 	fluxsrcv1 "github.com/fluxcd/source-controller/api/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -41,6 +42,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
@@ -447,6 +449,76 @@ func TestReconcile_DeleteWaitsForCascade(t *testing.T) {
 		if controllerutil.ContainsFinalizer(&post, FinalizerName) {
 			t.Errorf("HelmRelease finalizer not removed after Argo CD completed the cascade")
 		}
+	}
+}
+
+// Verifies hook ClusterRoles are marked Delete=false before the Application
+// is deleted, and nothing else is touched.
+func TestReconcile_DeleteRetainsHookClusterRoles(t *testing.T) {
+	stubIgnoreDetect(t)
+	sch := newScheme(t)
+
+	now := metav1.Now()
+	hr := sampleHelmRelease("kubedb", "kubedb")
+	hr.DeletionTimestamp = &now
+
+	app := &argov1a1.Application{
+		ObjectMeta: metav1.ObjectMeta{Name: "kubedb", Namespace: "argocd"},
+		Status: argov1a1.ApplicationStatus{Resources: []argov1a1.ResourceStatus{
+			{Group: "rbac.authorization.k8s.io", Version: "v1", Kind: "ClusterRole", Name: "appscode:license-checker", Hook: true},
+			{Group: "rbac.authorization.k8s.io", Version: "v1", Kind: "ClusterRole", Name: "kubedb"},
+			{Version: "v1", Kind: "ServiceAccount", Namespace: testNS, Name: "kubedb-hook", Hook: true},
+		}},
+	}
+	hookRole := &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{
+		Name:        "appscode:license-checker",
+		Annotations: map[string]string{"argocd.argoproj.io/sync-options": "Prune=false"},
+	}}
+	plainRole := &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "kubedb"}}
+	hookSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "kubedb-hook", Namespace: testNS}}
+
+	syncOptions := func(c client.Client, obj client.Object) string {
+		t.Helper()
+		if err := c.Get(context.Background(), client.ObjectKeyFromObject(obj), obj); err != nil {
+			t.Fatalf("get %s: %v", obj.GetName(), err)
+		}
+		return obj.GetAnnotations()["argocd.argoproj.io/sync-options"]
+	}
+
+	var atDelete string
+	c := fake.NewClientBuilder().
+		WithScheme(sch).
+		WithObjects(hr, app, hookRole, plainRole, hookSA).
+		WithStatusSubresource(&fluxhelmv2.HelmRelease{}, &argov1a1.Application{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if _, ok := obj.(*argov1a1.Application); ok {
+					atDelete = syncOptions(c, &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "appscode:license-checker"}})
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		}).
+		Build()
+
+	r := &HelmReleaseReconciler{
+		Client:        c,
+		Scheme:        sch,
+		ArgoClient:    c,
+		Mode:          mode.InCluster,
+		ArgoNamespace: "argocd",
+	}
+	if _, err := r.reconcileDelete(context.Background(), hr, "argocd"); err != nil {
+		t.Fatalf("reconcileDelete: %v", err)
+	}
+
+	if atDelete != "Prune=false,Delete=false" {
+		t.Errorf("hook ClusterRole sync-options when the Application was deleted = %q, want %q", atDelete, "Prune=false,Delete=false")
+	}
+	if got := syncOptions(c, plainRole); got != "" {
+		t.Errorf("non-hook ClusterRole sync-options = %q, want none", got)
+	}
+	if got := syncOptions(c, hookSA); got != "" {
+		t.Errorf("hook ServiceAccount sync-options = %q, want none", got)
 	}
 }
 
