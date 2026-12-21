@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -30,11 +31,13 @@ import (
 
 	argov1a1 "github.com/argoproj/argo-cd/v3/pkg/apis/application/v1alpha1"
 	"github.com/argoproj/gitops-engine/pkg/health"
+	synccommon "github.com/argoproj/gitops-engine/pkg/sync/common"
 	fluxhelmv2 "github.com/fluxcd/helm-controller/api/v2"
 	fluxmeta "github.com/fluxcd/pkg/apis/meta"
 	"github.com/fluxcd/pkg/chartutil"
 	fluxsrcv1 "github.com/fluxcd/source-controller/api/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -457,6 +460,9 @@ func (r *HelmReleaseReconciler) deleteApplication(ctx context.Context, hr *fluxh
 		return false, err
 	}
 	if app.DeletionTimestamp.IsZero() {
+		if err := r.retainHookClusterRoles(ctx, app); err != nil {
+			return false, err
+		}
 		if err := r.ArgoClient.Delete(ctx, app); err != nil && !apierrors.IsNotFound(err) {
 			return false, err
 		}
@@ -471,6 +477,84 @@ func (r *HelmReleaseReconciler) deleteApplication(ctx context.Context, hr *fluxh
 		return false, err
 	}
 	return false, nil
+}
+
+// retainHookClusterRoles marks the Application's hook ClusterRoles
+// Delete=false so its cascade delete leaves them behind. Charts share some of
+// them (appscode:license-checker), and Argo CD tracks a hook under whichever
+// Application recreated it last.
+func (r *HelmReleaseReconciler) retainHookClusterRoles(ctx context.Context, app *argov1a1.Application) error {
+	for _, res := range app.Status.Resources {
+		// Only ClusterRoles: Helm leaves hooks on uninstall, and fargocd's
+		// RBAC covers patching no other kind.
+		if !res.Hook || res.Group != rbacv1.GroupName || res.Kind != "ClusterRole" {
+			continue
+		}
+		version := res.Version
+		if version == "" {
+			version = "v1"
+		}
+		obj := &unstructured.Unstructured{}
+		obj.SetGroupVersionKind(schema.GroupVersionKind{Group: res.Group, Version: version, Kind: res.Kind})
+		obj.SetName(res.Name)
+		if err := r.retainObject(ctx, obj); err != nil {
+			return fmt.Errorf("retain hook ClusterRole %s: %w", res.Name, err)
+		}
+	}
+	return nil
+}
+
+// retainObject adds Delete=false to obj's sync options. An empty merge patch
+// reads the live object, so this needs only the patch verb and no informer;
+// the resourceVersion makes the second patch fail if it changed in between.
+func (r *HelmReleaseReconciler) retainObject(ctx context.Context, obj *unstructured.Unstructured) error {
+	if err := r.Patch(ctx, obj, client.RawPatch(types.MergePatchType, []byte("{}"))); err != nil {
+		return r.skipForbidden(ctx, obj, err)
+	}
+	current := obj.GetAnnotations()[synccommon.AnnotationSyncOptions]
+	options := withSyncOption(current, synccommon.SyncOptionDisableDeletion)
+	if options == current {
+		return nil
+	}
+	patch, err := json.Marshal(map[string]any{
+		"metadata": map[string]any{
+			"resourceVersion": obj.GetResourceVersion(),
+			"annotations":     map[string]string{synccommon.AnnotationSyncOptions: options},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	return r.skipForbidden(ctx, obj, r.Patch(ctx, obj, client.RawPatch(types.MergePatchType, patch)))
+}
+
+// skipForbidden lets the delete go on without retaining obj: the RBAC
+// escalation check refuses patching a ClusterRole whose rules fargocd lacks.
+func (r *HelmReleaseReconciler) skipForbidden(ctx context.Context, obj *unstructured.Unstructured, err error) error {
+	if apierrors.IsForbidden(err) {
+		log.FromContext(ctx).Info("skip retaining hook object", "name", obj.GetName(), "reason", err.Error())
+		return nil
+	}
+	return client.IgnoreNotFound(err)
+}
+
+func withSyncOption(current, option string) string {
+	key, _, _ := strings.Cut(option, "=")
+	out := []string{}
+	for _, o := range strings.Split(current, ",") {
+		o = strings.TrimSpace(o)
+		if o == "" {
+			continue
+		}
+		if k, _, _ := strings.Cut(o, "="); k == key {
+			if o == option {
+				return current
+			}
+			continue
+		}
+		out = append(out, o)
+	}
+	return strings.Join(append(out, option), ",")
 }
 
 // appName projects an HelmRelease into an Application name. It honours the
